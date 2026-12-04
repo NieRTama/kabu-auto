@@ -548,6 +548,8 @@
 
   async function fetchJson(url) {
     const r = await fetch(API + url);
+    // 本体の再起動でログイン状態が消えると全APIが401になり、画面が止まったように見える（2026-12-04）
+    if (r.status === 401) { location.href = '/login'; throw new Error('ログインし直してください'); }
     return r.json();
   }
 
