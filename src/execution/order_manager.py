@@ -9,7 +9,7 @@
 """
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from loguru import logger
@@ -58,6 +58,11 @@ class OrderManager:
         # 承認IDごとに直列化し、最初の1件だけが発注からAPPROVED確定までを完了する。
         self._approval_locks: dict[int, threading.Lock] = {}
         self._approval_locks_guard = threading.Lock()
+        # 前回の建玉照合で見つけたズレ。同じズレは再通知しない（2026-12-04、15秒ごとに700回通知された）。
+        # ponytail: メモリだけなので再起動ごとに1回は通知が出る（許容）
+        self._last_drift: frozenset = frozenset()
+        self._broker_caps: dict[str, int] = {}  # ブローカーの株数がDBより少ない銘柄 → ブローカーの株数
+        self._sync_lock = threading.Lock()  # 保有の同期ボタンの二度押し対策
 
     def sync_on_startup(self) -> None:
         """起動時にAPIの注文状態と DB を同期する（ライブモードのみ）。
@@ -200,6 +205,31 @@ class OrderManager:
             logger.warning(f"建玉照合失敗（次回再試行）: {e}")
             return {"ok": False, "drift": [], "error": str(e)}
 
+        drift = self._drift(broker_positions)
+        self._broker_caps = {d["symbol"]: d["broker_qty"] for d in drift
+                             if d["broker_qty"] < d["db_qty"]}
+        if drift:
+            detail = "; ".join(
+                f"{d['symbol']}: DB={d['db_qty']}株 ブローカー={d['broker_qty']}株"
+                for d in sorted(drift, key=lambda d: d["symbol"])
+            )
+            key = frozenset((d["symbol"], d["db_qty"], d["broker_qty"]) for d in drift)
+            if key != self._last_drift:
+                self._last_drift = key
+                logger.critical(f"建玉ドリフト検知: {detail}")
+                alert(
+                    "建玉ドリフト検知（要確認）",
+                    f"DBとブローカー実建玉に差異があります。新規発注を停止しました: {detail}",
+                )
+            if not halt.is_halted():
+                halt.engage(f"建玉ドリフト検知: {detail}")
+            return {"ok": False, "drift": drift}
+        self._last_drift = frozenset()
+        return {"ok": True, "drift": []}
+
+    @staticmethod
+    def _drift(broker_positions: list) -> list[dict]:
+        """DBの Position とブローカーの保有(LeavesQty)の差を銘柄ごとに返す。"""
         # 銘柄コードは大文字小文字を正規化してから照合する。東証の英字混在証券コード
         # （例: '336A'）で、ウォッチリスト登録時の表記とブローカーAPIの表記（常に大文字）が
         # 食い違うと、同一建玉が別銘柄として誤認識されドリフト誤検知・kill switch誤作動を
@@ -228,25 +258,114 @@ class OrderManager:
                 ).all()
             }
 
-        drift = [
+        return [
             {"symbol": sym, "db_qty": db_qty.get(sym, 0), "broker_qty": broker_qty.get(sym, 0)}
             for sym in (set(db_qty) | set(broker_qty)) - open_symbols
             if db_qty.get(sym, 0) != broker_qty.get(sym, 0)
         ]
-        if drift:
-            detail = "; ".join(
-                f"{d['symbol']}: DB={d['db_qty']}株 ブローカー={d['broker_qty']}株"
-                for d in drift
-            )
-            logger.critical(f"建玉ドリフト検知: {detail}")
-            alert(
-                "建玉ドリフト検知（要確認）",
-                f"DBとブローカー実建玉に差異があります。新規発注を停止しました: {detail}",
-            )
-            if not halt.is_halted():
-                halt.engage(f"建玉ドリフト検知: {detail}")
-            return {"ok": False, "drift": drift}
-        return {"ok": True, "drift": []}
+
+    def sync_positions_with_broker(self) -> dict:
+        """ズレている銘柄の建玉を、ブローカーの保有と注文履歴に合わせて直す（ダッシュボードのボタン用）。
+
+        2026-12-04: 人が kabuステーションで手売りした 4425 がDBに残り、取引停止と売りの拒否が続いた。
+        今後も手で売買するため、ボタン1つで直せるようにする。
+        1. /orders のうちDBに無い約定済みの現物注文（＝手で出した注文）を、実際の約定値で取り込む。
+        2. それでも合わない分（/orders に残っていない前日以前の手売買）は、ブローカーの株数に合わせる
+           調整を記録する。売りは取得単価で（損益0）、買いは /positions の取得単価で。
+        取引停止は解除しない（人が結果を見て「取引再開」する）。
+        """
+        if self._is_paper or self._mode == tm.DRY_RUN:
+            return {"imported": [], "adjusted": [], "drift_after": []}
+        if not self._sync_lock.acquire(blocking=False):
+            raise RuntimeError("保有の同期を実行中です。終わってから押し直してください")
+        try:
+            return self._sync_positions_locked()
+        finally:
+            self._sync_lock.release()
+
+    def _sync_positions_locked(self) -> dict:
+        positions = self._broker.get_positions()
+        orders = self._broker.get_orders()
+        targets = {d["symbol"] for d in self._drift(positions)}
+        with get_session() as session:
+            known = set(session.scalars(select(Trade.order_id)).all())
+
+        imported = []
+        unsure: set[str] = set()  # 単価不明・約定直後の注文がある銘柄（調整すると後で二重計上しうる）
+        # ponytail: 約定から60秒未満の注文は取り込まない。kabu-auto 自身の注文は送信から記録まで
+        # 1秒かからないので、記録前の自分の注文を「手の注文」と取り違えない
+        settled = clock.now() - timedelta(seconds=60)
+        manual = [o for o in orders
+                  if (o.get("Symbol") or "").upper() in targets and o.get("ID") not in known
+                  and str(o.get("CashMargin")) == "1" and str(o.get("State")) == "5"]  # 型の揺れに備え文字列で比べる
+        for o in sorted(manual, key=self._fill_time):
+            price, qty = self._extract_fill(o)
+            if qty and (not price or self._fill_time(o) > settled):
+                unsure.add(o["Symbol"].upper())
+            if not price or not qty or self._fill_time(o) > settled:
+                continue  # 取消・失効（約定0株）・単価不明・約定直後
+            side = "SELL" if str(o.get("Side")) == "1" else "BUY"
+            symbol = o["Symbol"].upper()
+            filled_at = self._fill_time(o)
+            self._record_trade(o["ID"], symbol, side, qty, price, status=st.FILLED,
+                               filled_at=filled_at, source="manual_sync", order_type="MARKET")
+            self._apply_fill(o["ID"], symbol, side, qty, price, filled_at, source="manual_sync")
+            imported.append({"order_id": o["ID"], "symbol": symbol, "side": side,
+                             "qty": qty, "price": price})
+
+        adjusted = []
+        cost: dict[str, list] = {}  # 銘柄 → [株数, 取得額]（同じ銘柄の行が複数あれば加重平均）
+        margin = set()  # 信用の建玉がある銘柄は現物として調整しない
+        for p in positions:
+            sym = (p.get("Symbol") or "").upper()
+            if str(p.get("Side")) == "1" or p.get("MarginTradeType"):
+                margin.add(sym)
+            q = int(p.get("LeavesQty") or 0)
+            c = cost.setdefault(sym, [0, 0.0])
+            c[0] += q
+            c[1] += q * float(p.get("Price") or 0)
+        broker_price = {s: (v[1] / v[0] if v[0] else 0) for s, v in cost.items()}
+        for d in self._drift(positions):
+            symbol, diff = d["symbol"], d["broker_qty"] - d["db_qty"]
+            if symbol in unsure or symbol in margin:
+                continue  # ズレとして残し、人が確認する
+            with get_session() as session:
+                avg_cost = session.scalar(select(Position.avg_cost).where(Position.symbol == symbol))
+            side = "BUY" if diff > 0 else "SELL"
+            price = float((broker_price.get(symbol) if diff > 0 else avg_cost) or 0)
+            if price <= 0:
+                continue  # 単価が分からない調整はしない（ズレとして残し、人が確認する）
+            order_id = f"SYNC-{symbol}-{uuid.uuid4().hex[:8]}"
+            now = clock.now()
+            self._record_trade(order_id, symbol, side, abs(diff), price, status=st.FILLED,
+                               filled_at=now, source="manual_sync", order_type="MARKET")
+            self._apply_fill(order_id, symbol, side, abs(diff), price, now, source="manual_sync")
+            adjusted.append({"symbol": symbol, "side": side, "qty": abs(diff), "price": price})
+
+        drift_after = self._drift(positions)
+        if not drift_after:
+            self._last_drift = frozenset()
+            self._broker_caps = {}
+        logger.warning(f"建玉をブローカーに合わせました: 取込={imported} 調整={adjusted} 残り={drift_after}")
+        return {"imported": imported, "adjusted": adjusted, "drift_after": drift_after}
+
+    @staticmethod
+    def _fill_time(order: dict) -> datetime:
+        """注文の最後の約定時刻（日本時間のまま tz を外す）。取れなければ今。"""
+        days = [d.get("ExecutionDay") for d in order.get("Details") or []
+                if d.get("RecType") == 8 and d.get("ExecutionDay")]
+        try:
+            return datetime.fromisoformat(max(days)).replace(tzinfo=None)
+        except (ValueError, TypeError):
+            return clock.now()
+
+    def broker_qty_cap(self, symbol: str) -> Optional[int]:
+        """直近の照合でブローカーの株数がDBより少なかった銘柄なら、ブローカーの株数を返す。
+
+        手売り等でブローカーに無い株を売ろうとすると Code=8 で拒否され続ける（2026-12-04、4425で29回）。
+        退出はこの株数までにする。ズレが無ければ None。
+        """
+        return self._broker_caps.get(symbol.upper())
 
     def _reconcile_trade(self, trade: Trade) -> None:
         """1件のTradeをAPI照会で取得し直して状態を収束させる（on_order_event用）。"""

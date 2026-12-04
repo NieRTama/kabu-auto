@@ -124,6 +124,9 @@ def main() -> None:
         （呼び出し元のRiskManager.get_current_prices()がOHLCV終値へフォールバックする）。
         """
         prices = {}
+        # 休場日（土曜9:00の週次レポート等）や未ログイン中は板が401を返すだけなので叩かない
+        if market_calendar.is_holiday(clock.today()) or broker_auth.is_expired():
+            return prices
         for sym in symbols:
             try:
                 board = client.get_board(sym)

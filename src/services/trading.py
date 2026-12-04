@@ -16,6 +16,7 @@ import uuid
 from loguru import logger
 from sqlalchemy import func, select
 
+from src.core import broker_auth
 from src.core import buying_power
 from src.core import clock
 from src.core import market_calendar
@@ -434,6 +435,8 @@ class TradingServices:
         """
         if not TradingScheduler.is_market_open():
             return
+        if broker_auth.is_expired():
+            return  # 未ログイン中は照会が失敗し続けるだけ（11/30 は1日1000件超の警告）。回復は auth_recovery_check が見る
         try:
             self.order_mgr.reconcile_open_orders()
         except Exception as e:
@@ -550,6 +553,8 @@ class TradingServices:
         if not TradingScheduler.is_market_open():
             return
         is_paper = self.trading_conf.get("mode", "paper") == "paper"
+        if not is_paper and broker_auth.is_expired():
+            return  # 未ログイン中は板も発注も失敗する（reconcile_orders と同じ）
         # 監視対象は「ウォッチリスト（新規候補の母集団）」と「実際の保有建玉」の
         # 和集合にする。ウォッチリストのアクティブ切替・銘柄整理は新規シグナル
         # 判断のためのものであり、既に保有している建玉のリスク管理（損切り・
@@ -559,6 +564,9 @@ class TradingServices:
         for sym in symbols:
             try:
                 qty = _get_position_qty(sym)
+                cap = None if is_paper else self.order_mgr.broker_qty_cap(sym)
+                if cap is not None:
+                    qty = min(qty, cap)  # 手売り等でブローカーの株数が少ない（建玉照合が覚えたズレ）
                 if qty <= 0:
                     continue  # 保有していない銘柄の板取得は無駄なのでスキップ
                 if is_paper:

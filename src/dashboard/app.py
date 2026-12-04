@@ -1058,6 +1058,20 @@ async def release_halt(_: None = Depends(_verify_emergency_token)):
     return {"status": "ok", "message": "取引を再開しました", **result}
 
 
+@app.post("/api/positions/sync")
+async def sync_positions(_: None = Depends(_verify_emergency_token)):
+    """手で売買してズレた建玉を、ブローカーの保有と注文履歴に合わせて直す（X-Emergency-Token 必須）。
+
+    取引停止は解除しない。結果を確かめてから DELETE /api/halt で再開する。
+    """
+    if _order_manager is None:
+        raise HTTPException(status_code=503, detail="OrderManagerが初期化されていません")
+    try:
+        return {"status": "ok", **_order_manager.sync_positions_with_broker()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ─── ブローカー側逆指値ストップ（4.3）──────────────────────────────────────
 
 

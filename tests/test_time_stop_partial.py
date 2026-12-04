@@ -136,6 +136,7 @@ class TestPartialTakeQty:
 class TestStopLossCheckWiring:
     def _run(self, exit_ret=(False, ""), partial_qty=0, order_id="o1"):
         client, risk, order_mgr = MagicMock(), MagicMock(), MagicMock()
+        order_mgr.broker_qty_cap.return_value = None  # 建玉のズレなし
         risk.evaluate_exit.return_value = exit_ret
         risk.partial_take_qty.return_value = partial_qty
         order_mgr.sell_market.return_value = order_id

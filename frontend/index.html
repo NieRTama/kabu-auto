@@ -272,6 +272,14 @@
       <span id="kill-switch-msg" style="font-size:0.8rem;color:#f87171;margin-left:8px;"></span>
       <hr style="border-color:#334155;margin:16px 0;">
       <p style="color:#94a3b8; font-size:0.85rem; margin-bottom:8px;">
+        kabuステーションで手動売買して「建玉ドリフト」が出たとき: 証券会社の保有と注文履歴を取り直し、
+        手動の約定をそのまま取り込んで建玉を合わせます。取引停止は解除しないので、結果を確認してから再開してください。
+      </p>
+      <button onclick="syncPositions()"
+        style="background:#1e3a5f;color:#bfdbfe;border:1px solid #2563eb;border-radius:8px;padding:8px 16px;cursor:pointer;">保有を証券会社に合わせる</button>
+      <span id="sync-positions-msg" style="font-size:0.8rem;color:#f87171;margin-left:8px;"></span>
+      <hr style="border-color:#334155;margin:16px 0;">
+      <p style="color:#94a3b8; font-size:0.85rem; margin-bottom:8px;">
         保有銘柄にブローカー側の逆指値ストップ（保険）を置きます。PC/アプリ停止時でも
         証券会社側で損切りが効きます（ライブ/セミライブのみ）。
       </p>
@@ -1745,6 +1753,31 @@
       if (!r.ok) { msg.textContent = 'エラー: ' + (d.detail || r.statusText); return; }
       alert(d.message || '実行しました');
       await loadStatus();
+    } catch (e) {
+      msg.textContent = 'エラー: ' + e.message;
+    }
+  }
+
+  // ── 保有を証券会社に合わせる（手動売買でズレたとき）──────────────
+  async function syncPositions() {
+    const msg = document.getElementById('sync-positions-msg');
+    msg.textContent = '';
+    if (!confirm('証券会社の保有と注文履歴を取り直して、ズレている銘柄の建玉を合わせます。よろしいですか？')) return;
+    const token = prompt('緊急決済トークンを入力してください（起動時のコンソール表示で確認）:');
+    if (!token) return;
+    try {
+      const r = await fetch(API + '/api/positions/sync', { method: 'POST', headers: { 'X-Emergency-Token': token } });
+      const d = await r.json();
+      if (!r.ok) { msg.textContent = 'エラー: ' + (d.detail || r.statusText); return; }
+      const side = s => s === 'SELL' ? '売' : '買';
+      const lines = [
+        ...d.imported.map(x => `取込: ${x.symbol} ${side(x.side)} ${x.qty}株 @${x.price}（注文 ${x.order_id}）`),
+        ...d.adjusted.map(x => `調整: ${x.symbol} ${side(x.side)} ${x.qty}株 @${x.price}（注文履歴に無いため${x.side === 'SELL' ? '取得単価・損益0' : '証券会社の取得単価'}で記録）`),
+        ...d.drift_after.map(x => `未解消: ${x.symbol} DB=${x.db_qty}株 証券会社=${x.broker_qty}株`),
+      ];
+      alert((lines.length ? lines.join('\n') : 'ズレはありませんでした') +
+            (d.drift_after.length ? '' : '\n\nズレは解消しました。取引停止中なら「取引停止を解除」で再開できます。'));
+      await loadAll();
     } catch (e) {
       msg.textContent = 'エラー: ' + e.message;
     }

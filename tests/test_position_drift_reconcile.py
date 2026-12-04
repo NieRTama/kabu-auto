@@ -182,3 +182,21 @@ class TestReconcilePositionsWithBroker:
             result = om.reconcile_positions_with_broker()
         assert result["ok"] is False
         assert halt.is_halted() is False  # API失敗自体はドリフト確定ではないので停止しない
+
+
+def test_same_drift_alerts_once(isolated_db):
+    """同じズレは1回だけ通知する（2026-12-04、手売りした4425のズレが15秒ごとに700回通知された）。"""
+    _add_position("4425", 100)
+    with _make_om("live") as (om, client):
+        client.get_positions.return_value = []
+        with patch.object(mod, "alert") as alert_mock:
+            for _ in range(3):
+                assert om.reconcile_positions_with_broker()["ok"] is False
+            assert alert_mock.call_count == 1
+            client.get_positions.return_value = [{"Symbol": "4425", "LeavesQty": 100}]
+            assert om.reconcile_positions_with_broker()["ok"] is True   # 解消したら忘れる
+            client.get_positions.return_value = []
+            om.reconcile_positions_with_broker()
+            assert alert_mock.call_count == 2                           # 再発は通知する
+        assert om.broker_qty_cap("4425") == 0
+        assert om.broker_qty_cap("7203") is None
