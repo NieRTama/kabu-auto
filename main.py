@@ -29,7 +29,7 @@ from src.core import (
 )
 from src.core import alerts as alerts_mod
 from src.core.alerts import alert
-from src.core.netutil import is_port_available
+from src.core.netutil import is_port_available, serve_in_selector_loop
 from src.core.scheduler import TradingScheduler
 from src.api.kabu_client import KabuClient
 from src.data import database as db
@@ -754,13 +754,10 @@ def main() -> None:
         logger.warning(f"{msg}。ダッシュボードが起動できない可能性があります。")
 
     dash_thread = threading.Thread(
-        target=uvicorn.run,
-        kwargs={
-            "app": dashboard_app,
-            "host": dash_host,
-            "port": dash_port,
-            "log_level": "warning",
-        },
+        target=serve_in_selector_loop,
+        args=(uvicorn.Server(uvicorn.Config(
+            app=dashboard_app, host=dash_host, port=dash_port, log_level="warning",
+        )),),
         daemon=True,
     )
     dash_thread.start()
