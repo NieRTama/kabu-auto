@@ -654,26 +654,29 @@ def main() -> None:
         token = get_emergency_token()
         if not token:
             return
-        prev_id = None
+        prev_ids = []
         if _emg_token_state_path.exists():
             try:
-                prev_id = json.loads(_emg_token_state_path.read_text(encoding="utf-8")).get("message_id")
+                state = json.loads(_emg_token_state_path.read_text(encoding="utf-8"))
+                prev_ids = state.get("message_ids") or [state.get("message_id")]
             except (json.JSONDecodeError, OSError):
-                prev_id = None
-        if prev_id:
+                prev_ids = []
+        for prev_id in filter(None, prev_ids):
             try:
                 remote.delete(prev_id)
             except Exception as e:
                 logger.warning(f"前日分の緊急決済トークン投稿の削除に失敗しました: {e}")
+        # トークンは見出しと別のメッセージにする（スマホで長押しコピーしたとき見出しが混ざらないように）
         try:
-            new_id = remote.send(
-                f"🔑 緊急決済トークン（X-Emergency-Token ヘッダー用、{clock.today().isoformat()}時点）\n{token}"
-            )
+            new_ids = [
+                remote.send(f"🔑 緊急決済トークン（X-Emergency-Token ヘッダー用、{clock.today().isoformat()}時点）"),
+                remote.send(token),
+            ]
         except Exception as e:
             logger.error(f"緊急決済トークンのDiscord投稿に失敗しました: {e}")
             return
         _emg_token_state_path.write_text(
-            json.dumps({"message_id": new_id, "date": clock.today().isoformat()}),
+            json.dumps({"message_ids": new_ids, "date": clock.today().isoformat()}),
             encoding="utf-8",
         )
 
