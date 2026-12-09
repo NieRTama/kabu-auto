@@ -47,7 +47,16 @@ def test_breakeven_at_a_loss_paused(isolated_db):
     _hold(peak=1030.0)  # ピーク +3% で建値ストップが有効（トレーリング 1030×0.96=988.8 より建値が高い）
     risk_mod.STOP_LOSS_PAUSE.write_text("")
     assert _exit(995.0) == (False, "")
-    assert _exit(1000.0) == (True, "trailing_stop")  # 取得単価ちょうどは損が出ないので売る
+    # 取得単価ちょうども売らない。成行は1刻み下で約定しうる（2026-12-09 の 9434: 243.5円で発動し 243.4円で約定、-20円）
+    assert _exit(1000.0) == (False, "")
+
+
+def test_breakeven_9434_case_paused(isolated_db):
+    _hold(avg_cost=243.5, peak=249.0)
+    risk_mod.STOP_LOSS_PAUSE.write_text("")
+    assert _exit(243.5) == (False, "")
+    risk_mod.STOP_LOSS_PAUSE.unlink()
+    assert _exit(243.5) == (True, "trailing_stop")  # pause が無ければ従来どおり建値で撤退
 
 
 def test_sell_signal_at_a_loss_paused(isolated_db):

@@ -29,6 +29,8 @@ LOT_SIZE = 100
 
 # 置くと損切り・保有期限の売りと、取得単価を下回る売りを止める（本体の再起動不要。消せば再開）
 STOP_LOSS_PAUSE = Path(__file__).resolve().parents[2] / "data" / "stop_loss.pause"
+# pause 中の成行の退出は、取得単価よりこの割合以上高いときだけ出す（成行の約定のずれで損にしない）
+PAUSE_EXIT_MARGIN = 0.005
 
 
 def loss_sell_paused(symbol: str, price: float) -> bool:
@@ -615,9 +617,11 @@ class RiskManager:
                 effective_stop_price = max(effective_stop_price, peak * (1 - trailing_pct))
 
         # data/stop_loss.pause がある間は損切りと保有期限の売りをしない（2026-11-10 ユーザー指示）。
-        # 建値ストップ・トレーリング（armed）も、取得単価を下回るなら売らない（2026-11-19 ユーザー指示）
+        # 建値ストップ・トレーリング（armed）も、取得単価を下回るなら売らない（2026-11-19 ユーザー指示）。
+        # 成行は判定値より下で約定しうるので余裕を見る（2026-12-09: 9434 が取得単価ちょうどで発動し、
+        # 1刻み下の 243.4円で約定して -20円）
         paused = STOP_LOSS_PAUSE.exists()
-        blocked = paused and (not armed or current_price < avg_cost)
+        blocked = paused and (not armed or current_price < avg_cost * (1 + PAUSE_EXIT_MARGIN))
         if current_price <= effective_stop_price and not blocked:
             pnl_pct = (current_price - avg_cost) / avg_cost
             reason = "trailing_stop" if armed else "stop_loss"
